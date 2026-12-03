@@ -979,7 +979,7 @@ export default {
       // own test type server-side regardless of this value (see buildSignificantEdgesUrl).
       fullNetworkStatsTestType: 'nonparametric',
       // User-editable p-value threshold for this panel (see the threshold text field
-      // above) -- the backend (GetCosmographView's unbounded-significance branch) ranks
+      // above) -- the backend (GetFullNetworkView's unbounded-significance branch) ranks
       // and computes weighted degree over every edge at or below this, then truncates
       // edges/nodes to their own separate caps (fullNetworkStatsMaxEdges/MaxNodes); the
       // fields below reflect the true (pre-truncation) totals it reports, for
@@ -1279,7 +1279,7 @@ export default {
     },
     // Only Leiden's partition actually changes with the resolution parameter --
     // the backend computes the others once and reuses that result for every
-    // resolution slot (see RESOLUTION_INDEPENDENT_METHODS in metagraph.py).
+    // resolution slot (see RESOLUTION_INDEPENDENT_METHODS in community_detection.py).
     algorithmUsesResolution() {
       return this.selectedAlgorithm === 'leiden';
     },
@@ -1291,7 +1291,7 @@ export default {
       if (!text.includes('.')) text = text + '.0';
       return text;
     },
-    // Names the per-node field (e.g. "community_r1.0") that getLeidenMetagraph()
+    // Names the per-node field (e.g. "community_r1.0") that getCommunities
     // attaches for the currently-selected resolution.
     communityField() {
       return `community_r${this.currentResolutionKey}`;
@@ -1868,28 +1868,28 @@ export default {
       params.set('testType', this.wholeNetworkTests.testType);
       params.set('density', String(this.density));
       if (this.contextValue != null) params.set('c', this.contextValue);
-      return `${BASE_URL}/metagraph/api/getCosmograph/?${params.toString()}`;
+      return `${BASE_URL}/network/api/getFullNetwork/?${params.toString()}`;
     },
 
-    // "Full Network Statistics" panel: a getCosmograph fetch scoped by
+    // "Full Network Statistics" panel: a getFullNetwork fetch scoped by
     // significance (threshold) rather than density
     buildWholeNetworkByPvalThreshUrl() {
       const params = new URLSearchParams();
       params.set('testType', this.fullNetworkStatsTestType);
       params.set('threshold', String(this.fullNetworkStatsThreshold));
-      // Explicit opt-in into GetCosmographView's ranking/truncation branch (see
-      // _rank_and_truncate_significant_network in metagraph.py) -- only this request
+      // Explicit opt-in into GetFullNetworkView's ranking/truncation branch (see
+      // _rank_and_truncate_significant_network in views/network.py) -- only this request
       // should ever get the truncated top-N ranking, regardless of what other params
       // it does or doesn't carry.
       params.set('full_network_stats', 'true');
       if (this.contextValue != null) params.set('c', this.contextValue);
-      return `${BASE_URL}/metagraph/api/getCosmograph/?${params.toString()}`;
+      return `${BASE_URL}/network/api/getFullNetwork/?${params.toString()}`;
     },
     // Fired by the contextValue watcher (immediate, so it also covers initial
     // load / state restored via loadState()) -- independent of sendWholeNetwork,
     // so switching context updates the stats panel even before the user sends
     // anything to the graph. full_network_stats=true is the explicit opt-in into
-    // GetCosmographView's ranking/truncation branch -- points/links come back
+    // GetFullNetworkView's ranking/truncation branch -- points/links come back
     // already limited to the top fullNetworkStatsMaxEdges/MaxNodes respectively, with
     // degree/weighted_degree/rank attached, so NodeRankingTable/EdgeRankingTable
     // are told to trust them as-is (see the `preranked` prop) rather than
@@ -1950,10 +1950,10 @@ export default {
 
     // Community Detection (Leiden clustering). Only available in 'whole' mode
     // (see the Analysis panel gating) -- reruns the whole-network fetch through
-    // getLeidenMetagraph instead of getCosmograph. Requests only the single
+    // getCommunities instead of getFullNetwork. Requests only the single
     // resolution currently entered -- the backend computes one clustering per
     // requested resolution (see the `for resolution in resolutions` loop in
-    // GetLeidenMetagraphView), so asking for just one instead of a whole preset
+    // GetCommunitiesView), so asking for just one instead of a whole preset
     // list is a lot cheaper on larger networks. This also means changing the
     // resolution input no longer recolors instantly (there's nothing to recolor
     // with until it's actually fetched) -- the user has to click "Run"/"Re-run
@@ -1966,7 +1966,7 @@ export default {
       params.set('resolutions', String(this.leidenResolution));
       params.set('algorithm', this.selectedAlgorithm);
       if (this.contextValue != null) params.set('c', this.contextValue);
-      return `${BASE_URL}/metagraph/api/getLeidenMetagraph/?${params.toString()}`;
+      return `${BASE_URL}/community-detection/api/getCommunities/?${params.toString()}`;
     },
     async runLeidenClustering() {
       if (this.lastNetworkMode !== 'whole') return;
@@ -2589,7 +2589,7 @@ export default {
       this.notifyTablesContentProduced('nodeSetAnnotation');
       try {
         const csrfToken = getCookie('csrftoken');
-        const response = await fetch(`${BASE_URL}/gemini/api/getGeminiLabel/`, {
+        const response = await fetch(`${BASE_URL}/annotation/api/annotateNodeSet/`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2623,7 +2623,7 @@ export default {
       this.communityAnnotationResults = {};
       try {
         const csrfToken = getCookie('csrftoken');
-        const response = await fetch(`${BASE_URL}/community-annotation/api/runCommunityAnnotation`, {
+        const response = await fetch(`${BASE_URL}/annotation/api/runCommunityAnnotation`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2666,7 +2666,7 @@ export default {
       if (!runId) return;
       try {
         const response = await fetch(
-          `${BASE_URL}/community-annotation/api/runCommunityAnnotationStatus?runId=${encodeURIComponent(runId)}`,
+          `${BASE_URL}/annotation/api/runCommunityAnnotationStatus?runId=${encodeURIComponent(runId)}`,
           { credentials: 'include' },
         );
         if (!response.ok) throw new Error("Community annotation status request was not ok");
@@ -3540,7 +3540,7 @@ export default {
       this.selectedNodes = [];
       this.isReadOnly = false;
       this.dropdownNodes= [];
-      // getCosmograph/getLeidenMetagraph scope the whole network to whatever
+      // getFullNetwork/getCommunities scope the whole network to whatever
       // context is currently selected, so a graph fetched under the old
       // context (or no context) is stale for the new one -- don't leave
       // lastNetworkMode pointing at it. User re-runs "Send Whole Network" /
@@ -3824,7 +3824,7 @@ export default {
       if (this.contextValue == null) this.fetchFullNetworkStatistics();
     },
     // Unlike testType above, threshold isn't overridden by a selected context (it's always
-    // applied server-side, see GetCosmographView/get_whole_network_new), so this always
+    // applied server-side, see GetFullNetworkView/get_whole_network_new), so this always
     // refetches. Debounced -- see fullNetworkStatsThresholdDebounce -- since this is a
     // free-typed number field and each fetch is a full significance scan server-side.
     fullNetworkStatsThreshold() {
