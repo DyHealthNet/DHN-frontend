@@ -291,6 +291,28 @@
                               </v-sheet>
                             </v-col>
                           </v-row>
+                          <template v-if="appliedNetworkSettings">
+                            <v-divider class="mb-3"></v-divider>
+                            <div class="d-flex align-center mb-2">
+                              <v-icon color="primary-darken-1" size="20" class="mr-2">
+                                {{ appliedNetworkSettings.mode === 'whole' ? 'mdi-web' : 'mdi-vector-line' }}
+                              </v-icon>
+                              <span class="text-subtitle-2">
+                                {{ appliedNetworkSettings.mode === 'whole' ? 'Whole Network' : 'Selected Nodes' }}
+                              </span>
+                            </div>
+                            <div v-for="row in appliedSettingsRows" :key="row.label"
+                                 class="d-flex justify-space-between text-body-2 py-1">
+                              <span class="text-medium-emphasis mr-2">{{ row.label }}</span>
+                              <span class="font-weight-medium text-right">{{ row.value }}</span>
+                            </div>
+                            <v-alert v-if="appliedSettingsOutdated" type="warning" variant="tonal"
+                                     density="compact" class="mt-2 text-caption">
+                              {{ appliedNetworkSettings.mode === 'whole'
+                                ? 'The Whole Network Settings have changed since this network was loaded. Click Send Whole Network to apply them.'
+                                : 'The Network Statistics Configuration has changed. Connect Nodes keeps using the settings shown here; click Send Selected Nodes to start a new network with the new settings.' }}
+                            </v-alert>
+                          </template>
                         </v-card-text>
                       </v-card>
                     </v-expansion-panel-text>
@@ -464,6 +486,7 @@
                           :nodes="graphNodes"
                           :edges="edgesForGraph"
                           :physics-on="physics_on"
+                          :cluster-field="clusteringActive ? communityField : null"
                           :point-color-fn="computePointColor"
                           :point-size-fn="computePointSize"
                           :link-color-fn="computeLinkColor"
@@ -612,7 +635,7 @@
                     ></v-select>
                 </template>
                 <template #append>
-                  <v-tooltip :text="undoStack.length ? 'Undo last action' : 'Nothing to undo'" location="bottom">
+                  <v-tooltip v-if="undoEnabled" :text="undoStack.length ? 'Undo last action' : 'Nothing to undo'" location="bottom">
                     <template v-slot:activator="{ props }">
                       <v-btn
                         icon
@@ -757,6 +780,12 @@ import NetworkTablesPanel from "@/components/network/NetworkTablesPanel.vue";
 import {computeWeightedDegree} from "@/components/network/networkRanking.js";
 import {useTheme} from 'vuetify';
 
+// Undo (toolbar button + per-action network snapshots) is switched off for now:
+// each snapshot JSON-clones the whole network through Vue's reactive proxies,
+// which noticeably delays rendering on large networks. Set to true to bring it
+// back -- pushUndoSnapshot() and the button are otherwise unchanged.
+const UNDO_ENABLED = false;
+
 
 
 export default {
@@ -803,6 +832,7 @@ export default {
       // than a diff/patch system, since a snapshot restore can't be corrupted by
       // an edge case in some per-action inverse logic.
       undoStack: [],
+      undoEnabled: UNDO_ENABLED,
 
       physics_on: true,
       // Graph-only: hides nodes with no edges in the currently displayed
@@ -1000,6 +1030,11 @@ export default {
       // respective settings panel changes, so they don't clobber each other's
       // currently-displayed network.
       lastNetworkMode: null,
+      // Settings the displayed network was actually built with, captured when a
+      // Send button / Connect Nodes request succeeds -- shown in Network Overview.
+      // Separate from the live inputs above, which only apply on the next click.
+      // Shape: see snapshotNetworkSettings().
+      appliedNetworkSettings: null,
 
       // Community Detection (Leiden clustering) -- only available in 'whole'
       // mode, since the backend endpoint clusters the whole density-filtered
@@ -1044,6 +1079,47 @@ export default {
     // this never needs to filter networkEdges itself. Selection panels
     // (selectedNetworkNodes, groupNodesFor, ...) keep reading networkNodes
     // directly -- only what's fed into Cosmograph is trimmed.
+    // Network Overview: label/value rows for the settings the displayed network
+    // was built with (appliedNetworkSettings), not the live panel inputs.
+    appliedSettingsRows() {
+      const applied = this.appliedNetworkSettings;
+      if (!applied) return [];
+      const testTypeLabels = { parametric: 'Parametric', nonparametric: 'Nonparametric' };
+      const correctionLabels = { bh: 'Benjamini-Hochberg (BH)', by: 'Benjamini-Yekutieli (BY)' };
+      const rows = [
+        { label: 'Test type', value: testTypeLabels[applied.testType] ?? applied.testType },
+        { label: 'Multiple testing correction', value: correctionLabels[applied.correction] ?? applied.correction },
+      ];
+      if (applied.mode === 'whole') {
+        rows.push({ label: 'Density', value: applied.density });
+      } else {
+        rows.push({ label: 'Significance threshold', value: applied.signThresh });
+        rows.push({
+          label: 'Top significant nodes',
+          value: `${applied.topNodesNumber} ${applied.topPerNodeCount ? 'per node type' : 'overall'}`,
+        });
+      }
+      if (this.clusteringActive && this.clusteringAlgorithm) {
+        const algo = this.communityAlgorithms.find((a) => a.value === this.clusteringAlgorithm)?.label ?? this.clusteringAlgorithm;
+        rows.push({
+          label: 'Community detection',
+          value: this.clusteringAlgorithm === 'leiden' ? `${algo} (resolution ${this.currentResolutionKey})` : algo,
+        });
+      }
+      return rows;
+    },
+    // True when the panel inputs for the displayed network's mode no longer match
+    // what it was built with -- i.e. the user edited settings but hasn't clicked
+    // the Send button (or run Connect Nodes) yet.
+    appliedSettingsOutdated() {
+      const applied = this.appliedNetworkSettings;
+      if (!applied) return false;
+      const current = this.snapshotNetworkSettings(applied.mode);
+      const keys = applied.mode === 'whole'
+        ? ['testType', 'correction', 'density']
+        : ['testType', 'correction', 'signThresh', 'topNodesNumber', 'topPerNodeCount'];
+      return keys.some((key) => applied[key] !== current[key]);
+    },
     graphNodes() {
       if (!this.hideUnconnected) return this.networkNodes;
       const connectedIds = new Set();
@@ -1787,11 +1863,19 @@ export default {
       this.isReadOnly = true;
       this.closeDropdown();
       //this.selectedNodes = []; // Clear the selection
+      // Replace, don't append: drop every previously fetched edge (whole network or
+      // earlier Connect Nodes results, possibly under other settings) so nothing
+      // from the old network reappears between the newly sent nodes.
+      this.allInternalEdges = [];
+      this.allExternalEdges = [];
+      this.resetCommunityAnnotation();
+      this.resetScoreClustering();
       this.filterForNetworkEdges();
       this.lastNetworkMode = 'nodes';
+      this.appliedNetworkSettings = this.snapshotNetworkSettings('nodes');
 
       await this.initializeCosmograph();
-      this.applyDesign();
+      this.finishGraphRebuild();
     },
 
     // Fetches the entire precomputed network filtered only by test type + density
@@ -1850,11 +1934,12 @@ export default {
         this.allExternalEdges = [];
         this.filterForNetworkEdges();
         this.lastNetworkMode = 'whole';
+        this.appliedNetworkSettings = this.snapshotNetworkSettings('whole');
         this.isReadOnly = true;
         this.closeDropdown();
 
         await this.initializeCosmograph();
-        this.applyDesign();
+        this.finishGraphRebuild();
       } catch (error) {
         console.error("Error fetching whole network:", error);
         this.infoText = "Could not load the whole network. Please try again.";
@@ -1960,9 +2045,13 @@ export default {
     // Clustering" again to fetch and apply a different resolution; see
     // runLeidenClustering.
     buildLeidenUrl() {
+      // Cluster the network that's actually displayed: the test type/density it
+      // was sent with, not whatever has since been typed into Whole Network
+      // Settings (those only apply on the next "Send Whole Network").
+      const applied = this.appliedNetworkSettings?.mode === 'whole' ? this.appliedNetworkSettings : null;
       const params = new URLSearchParams();
-      params.set('testType', this.wholeNetworkTests.testType);
-      params.set('density', String(this.density));
+      params.set('testType', applied?.testType ?? this.wholeNetworkTests.testType);
+      params.set('density', String(applied?.density ?? this.density));
       params.set('resolutions', String(this.leidenResolution));
       params.set('algorithm', this.selectedAlgorithm);
       if (this.contextValue != null) params.set('c', this.contextValue);
@@ -2042,8 +2131,14 @@ export default {
         this.isReadOnly = true;
         this.closeDropdown();
 
-        await this.initializeCosmograph();
-        this.applyDesign();
+        // Communities are grouped by the simulation's cluster force (CosmographGraph's
+        // clusterField, bound to communityField while clusteringActive) -- which only
+        // acts while the simulation runs, so physics is switched on here. The layout
+        // starts from scratch so communities form cleanly instead of only drifting
+        // out of the previous network's positions.
+        this.physics_on = true;
+        await this.initializeCosmograph({ freshLayout: true });
+        this.finishGraphRebuild();
       } catch (error) {
         console.error("Error running community detection:", error);
         this.infoText = error?.message || "Could not run community detection. Please try again.";
@@ -2095,7 +2190,9 @@ export default {
     // ...) -- rebuild node/edge color state against the fresh set and hand it
     // to CosmographGraph, which re-uploads (reusing the live instance via
     // setConfig() where it can, per its own comments).
-    async initializeCosmograph() {
+    // options.freshLayout: passed through to CosmographGraph.refreshData() --
+    // lay the network out from scratch instead of keeping current positions.
+    async initializeCosmograph(options = {}) {
       this.refreshNodeColorState();
       this.refreshEdgeScoreRange();
       // Callers reassign networkEdges (via filterForNetworkEdges()) and call this
@@ -2117,7 +2214,7 @@ export default {
         // (see CosmographGraph's _runConfigUpdate: no instance -> `new Cosmograph(...)`).
         await this.$refs.graph?.destroy();
       } else {
-        await this.$refs.graph?.refreshData();
+        await this.$refs.graph?.refreshData(options);
       }
       this.reapplySelection();
       // The native dblclick.zoom interceptor is attached once, on the persistent
@@ -2899,7 +2996,7 @@ export default {
           await this.fetchNodesAndEdges(firstNode, count); // Pass the first node to fetchNodesAndEdges
           this.filterForNetworkEdges();
           await this.initializeCosmograph();
-          this.applyDesign();
+          this.finishGraphRebuild();
         }
       } else {
         console.warn("No nodes in selectedNetworkNodes to process.");
@@ -2917,7 +3014,7 @@ export default {
         await this.fetchNodeGroupEdges(filteredNodeIds, minSpanTree);
         this.filterForNetworkEdges();
         await this.initializeCosmograph();
-        this.applyDesign();
+        this.finishGraphRebuild();
       }
     },
     async fetchNodesAndEdges(node, count=false) {
@@ -2926,7 +3023,8 @@ export default {
         const csrfToken = getCookie('csrftoken');
         const nodeID = node.id;
         const type = node.source_table.split("_").pop();
-        const limit = count ? this.topNodesNumber : "";
+        const settings = this.connectSettings();
+        const limit = count ? settings.topNodesNumber : "";
         let funct = "getNetwork"
         if (this.contextValue != null){
           funct = "getNetworkContext"
@@ -2940,12 +3038,12 @@ export default {
           "&l=" +
           encodeURIComponent(limit) +
           "&p=" +
-          encodeURIComponent(this.topPerNodeCount) +
+          encodeURIComponent(settings.topPerNodeCount) +
           "&s=" +
-          this.signThresh +
+          settings.signThresh +
             (this.contextValue != null ? "&c=" + encodeURIComponent(this.contextValue) : "") +
           "&o=" +
-          encodeURIComponent(JSON.stringify(this.selectedTests));
+          encodeURIComponent(JSON.stringify({ testType: settings.testType, correction: settings.correction }));
 
         const response = await fetch(api_string, {
           method: 'GET',
@@ -2967,6 +3065,7 @@ export default {
         }
 
         this.pushUndoSnapshot();
+        this.startConnectFetch(settings);
         this.setNetworkNodes(data);
       } catch (error) {
         console.error("Error fetching edges:", error);
@@ -2984,15 +3083,16 @@ export default {
         if (this.contextValue != null){
           funct = "getGroupNetworkContext"
         }
+        const settings = this.connectSettings();
         const api_string =
           BASE_URL +
           "/network/api/" + funct + "/?q=" +
           encodeURIComponent(JSON.stringify(nodes)) +
           "&s=" +
-          this.signThresh +
+          settings.signThresh +
             (this.contextValue != null ? "&c=" + encodeURIComponent(this.contextValue) : "") +
           "&o=" +
-          encodeURIComponent(JSON.stringify(this.selectedTests)) +
+          encodeURIComponent(JSON.stringify({ testType: settings.testType, correction: settings.correction })) +
           "&m=" +
           encodeURIComponent(minSpanTree);
 
@@ -3011,6 +3111,7 @@ export default {
         }
         const data = await response.json();
         this.pushUndoSnapshot();
+        this.startConnectFetch(settings);
         const nodeSet = new Set(nodes);
         if (minSpanTree){
           const edgeIdsToRemove = new Set(
@@ -3252,6 +3353,16 @@ export default {
     // Recolors/reweights nodes+edges based on current selection/external/theme
     // state without rebuilding the whole graph (kept lightweight so pan/zoom/
     // camera state isn't reset on every click or theme toggle).
+    // Use instead of applyDesign() right after initializeCosmograph(). Its
+    // refreshData() upload already carries the full design config (point/link
+    // colors, sizes, widths via CosmographGraph's designConfig()), and
+    // initializeCosmograph() already refreshed the edge score range and reapplied
+    // the selection -- so applyDesign()'s refreshDesign() would only recompute
+    // every point/link style a second time (~9 s on a ~500k-edge whole network).
+    // Only the state save is left to do.
+    finishGraphRebuild(saveState = true) {
+      if (saveState) this.saveState();
+    },
     async applyDesign(saveState = true) {
       if (!this.$refs.graph) return;
 
@@ -3364,7 +3475,7 @@ export default {
     async onHideUnconnectedChange(value) {
       this.hideUnconnected = value;
       await this.initializeCosmograph();
-      this.applyDesign();
+      this.finishGraphRebuild();
     },
     // Unlike hideUnconnected (which changes which points are even uploaded),
     // node color is now computed live per point (pointColorByFn), so switching
@@ -3429,6 +3540,7 @@ export default {
       this.nodeColorMode = 'group';
       this.edgeStyleMode = 'unweighted';
       this.lastNetworkMode = null;
+      this.appliedNetworkSettings = null;
       this.networkNodes = [];
       this.networkEdges = [];
       this.displayedNodes = null;
@@ -3447,15 +3559,12 @@ export default {
       this.clearNetworkWarn = false;
       this.resetNetworkFields();
       if(full){
+        // initializeCosmograph() is awaited and no separate refreshDesign() follows
+        // any more (see finishGraphRebuild()), so nothing from this clear can still
+        // be applying colors to the emptied network once loadState() (called right
+        // after by updateData()'s context switch) uploads its data.
         await this.initializeCosmograph();
-        // Awaited -- callers (updateData()'s context switch) await clearNetwork()
-        // as a whole and then immediately start loadState(), which overwrites
-        // networkNodes/nodeColorMode again; leaving this fire-and-forget let
-        // loadState() start mutating that same state while this call's own
-        // refreshDesign() was still applying colors for the just-cleared (empty)
-        // network, uploading it after loadState()'s data and leaving Cosmograph's
-        // "points data is empty or invalid" error on screen.
-        await this.applyDesign(saveState);
+        this.finishGraphRebuild(saveState);
       } else{
         await this.sendToNetwork()
       }
@@ -3474,7 +3583,7 @@ export default {
       this.allInternalEdges = this.networkEdges;
       await this.initializeCosmograph();
       this.checkSelectAll();
-      this.applyDesign(true);
+      this.finishGraphRebuild(true);
     },
     async saveNetworkImage() {
       await this.captureImage();
@@ -3497,8 +3606,12 @@ export default {
 
 
     // Advanced Settings methods
+    // Only stores the new values -- nothing is refetched here. Settings take
+    // effect on the next "Send Selected Nodes" / "Send Whole Network" click (or
+    // Connect Nodes action), never while the user is still typing. The Network
+    // Overview panel shows the settings the displayed network was actually built
+    // with (appliedNetworkSettings) and flags when these inputs have diverged.
     addSettings(data) {
-      //console.log("data: ", data)
       Object.entries(data).forEach(([key, value]) => {
         if (key in this) {
           this[key] = value; // Update the corresponding variable in the parent
@@ -3506,16 +3619,8 @@ export default {
           console.warn(`Unhandled key: ${key}`);
         }
       });
-      // These settings only drive the node-search flow -- if a whole-network
-      // graph is currently displayed, don't clobber it by re-running
-      // sendToNetwork() against an empty node selection.
-      if (this.lastNetworkMode === 'whole') return;
-      const selectedNodesSave = this.selectedNetworkNodes;
-      this.clearNetwork(false);
-      this.selectedNetworkNodes = selectedNodesSave;
-      this.sendToNetwork();
     },
-    // Whole Network Settings methods
+    // Whole Network Settings methods -- same "store only, apply on click" rule.
     updateWholeNetworkSettings(data) {
       Object.entries(data).forEach(([key, value]) => {
         if (key in this) {
@@ -3524,11 +3629,58 @@ export default {
           console.warn(`Unhandled key: ${key}`);
         }
       });
-      // Mirrors addSettings()'s guard: only rebuild if a whole-network graph is
-      // actually the one currently displayed.
-      if (this.lastNetworkMode === 'whole') {
-        this.sendWholeNetwork();
+    },
+    // The settings currently entered in the panel for the given mode -- what a
+    // request made right now would use. Stored as appliedNetworkSettings when a
+    // request actually succeeds.
+    snapshotNetworkSettings(mode) {
+      if (mode === 'whole') {
+        return {
+          mode,
+          testType: this.wholeNetworkTests.testType,
+          correction: this.wholeNetworkTests.correction,
+          density: this.density,
+        };
       }
+      return {
+        mode: 'nodes',
+        testType: this.selectedTests.testType,
+        correction: this.selectedTests.correction,
+        signThresh: this.signThresh,
+        topNodesNumber: this.topNodesNumber,
+        topPerNodeCount: this.topPerNodeCount,
+      };
+    },
+    // Settings a Connect Nodes request uses. A selected-nodes network's settings
+    // are fixed once it's built (by Send Selected Nodes, or by the first Connect
+    // Nodes on a whole network) -- edits in the Network Statistics Configuration
+    // only take effect on the next "Send Selected Nodes". Anything else (whole
+    // network / nothing recorded) takes the panel's current values.
+    connectSettings() {
+      return this.appliedNetworkSettings?.mode === 'nodes'
+        ? this.appliedNetworkSettings
+        : this.snapshotNetworkSettings('nodes');
+    },
+    // Called after a successful Connect Nodes fetch, before its result is merged
+    // in. Connecting from a whole network turns it into a selected-nodes network:
+    // only the selected nodes are kept (all whole-network edges dropped), the
+    // fetch result is added onto them, and the settings it used become the
+    // network's fixed settings. Within a selected-nodes network results append.
+    startConnectFetch(settings) {
+      if (this.appliedNetworkSettings?.mode === 'whole') this.keepOnlySelectedNodes();
+      this.appliedNetworkSettings = settings;
+    },
+    keepOnlySelectedNodes() {
+      const keepIds = new Set(this.selectedNetworkNodes.map((node) => node.id));
+      this.networkNodes = this.networkNodes.filter((node) => keepIds.has(node.id));
+      this.allInternalEdges = [];
+      this.allExternalEdges = [];
+      this.networkEdges = [];
+      // Communities/annotations belonged to the whole network being discarded.
+      this.clusteringActive = false;
+      if (this.nodeColorMode === 'community') this.nodeColorMode = 'group';
+      this.resetCommunityAnnotation();
+      this.resetScoreClustering();
     },
 
     // Context methods
@@ -3654,6 +3806,7 @@ export default {
         wholeNetworkTests: this.wholeNetworkTests,
         density: this.density,
         lastNetworkMode: this.lastNetworkMode,
+        appliedNetworkSettings: this.appliedNetworkSettings,
         nodeColorMode: this.nodeColorMode,
         edgeStyleMode: this.edgeStyleMode,
         // Community detection -- persisted so the legend still shows "Communities
@@ -3693,6 +3846,11 @@ export default {
       this.wholeNetworkTests = user_settings.wholeNetworkTests ?? { testType: 'parametric', correction: 'bh' };
       this.density = user_settings.density !== undefined ? parseFloat(user_settings.density) : 0.01;
       this.lastNetworkMode = user_settings.lastNetworkMode ?? null;
+      // Older saved states predate appliedNetworkSettings -- best effort: if they
+      // recorded which button built the network, assume the saved inputs were
+      // the ones applied (true back then, since every input change refetched).
+      this.appliedNetworkSettings = user_settings.appliedNetworkSettings
+        ?? (this.lastNetworkMode ? this.snapshotNetworkSettings(this.lastNetworkMode) : null);
       // Community detection -- older saved states won't have these fields, so
       // fall back to "no clustering" rather than showing a legend title for
       // data that isn't actually there.
@@ -3751,7 +3909,7 @@ export default {
 
         this.restoreUserSettings(user_settings);
         await this.initializeCosmograph(); // Reapply the state to the new network
-        this.applyDesign(false);
+        this.finishGraphRebuild(false);
         this.resumeCommunityAnnotationIfNeeded();
         this.resumeScoreClusteringIfNeeded();
       }
@@ -3769,6 +3927,9 @@ export default {
     // built up, at the cost of the clone itself -- capped at 3 entries to keep
     // that cost bounded even for large networks.
     pushUndoSnapshot() {
+      // Undo is disabled for now (see UNDO_ENABLED) -- skip the full network
+      // clone, which is the expensive part on large networks.
+      if (!UNDO_ENABLED) return;
       // structuredClone can't handle Vue's reactive Proxy-wrapped arrays/objects
       // (this.networkNodes, this.allInternalEdges, buildUserSettings() are all
       // reactive) -- it throws "Proxy object could not be cloned" regardless of
@@ -3793,7 +3954,7 @@ export default {
       this.filterForNetworkEdges();
       this.restoreUserSettings(snapshot.settings);
       await this.initializeCosmograph();
-      this.applyDesign();
+      this.finishGraphRebuild();
     },
   },
   watch: {

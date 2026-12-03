@@ -48,6 +48,13 @@ export default {
     pointDefaultSize: { type: Number, default: 11 },
     pointGreyoutOpacity: { type: Number, default: 0.55 },
     linkGreyoutOpacity: { type: Number, default: 0.35 },
+    // Name of a node field holding a cluster/community id (e.g. "community_r1.0").
+    // When set, the simulation pulls each point toward its cluster's center
+    // (Cosmograph's pointClusterBy force) so communities group in the layout.
+    // null = no cluster force, the layout behaves exactly as before.
+    clusterField: { type: String, default: null },
+    // Cluster force coefficient (cosmos.gl simulationCluster, default 0.1 there).
+    clusterStrength: { type: Number, default: 0.3 },
   },
   emits: [
     'point-click', 'link-click', 'background-click',
@@ -95,7 +102,11 @@ export default {
     // update, new data included -- only falls back to a full destroy + fresh
     // instance if setConfig() actually throws (e.g. a schema it can't
     // reconcile in place), rather than always paying for a teardown.
-    async refreshData() {
+    // freshLayout: discard existing point positions for this upload instead of
+    // keeping them (see preservePointPositionsOnDataUpdate below) -- used after a
+    // clustering run, so communities can form from scratch rather than only
+    // drifting out of the previous layout.
+    async refreshData({ freshLayout = false } = {}) {
       const container = this.$refs.container;
       if (!container) return;
 
@@ -106,11 +117,18 @@ export default {
       // an unclamped raw numeric column doing exactly that. Callers keep their
       // own full node/edge objects and pass them to pointColorFn/etc. by index
       // (see below), not through this upload.
-      const pointsForCosmo = this.nodes.map((node, i) => ({
-        id: node.id,
-        idx: i,
-        display_name: node.display_name ?? node.id,
-      }));
+      // Plus `cluster` while a clusterField is set -- the cluster force reads it
+      // from the uploaded table (pointClusterBy), not from the caller's objects.
+      const clusterField = this.clusterField;
+      const pointsForCosmo = this.nodes.map((node, i) => {
+        const point = {
+          id: node.id,
+          idx: i,
+          display_name: node.display_name ?? node.id,
+        };
+        if (clusterField) point.cluster = node[clusterField] ?? null;
+        return point;
+      });
       const nodeIdToIdx = new Map(pointsForCosmo.map((p) => [p.id, p.idx]));
       const linksForCosmo = this.edges.map((edge) => ({
         source: edge.source,
@@ -149,10 +167,21 @@ export default {
         // change) keep their existing position instead of the whole layout
         // jumping when Cosmograph rebuilds its simulation engine on a points
         // change -- doesn't make the update itself any cheaper, just less
-        // jarring to watch.
-        preservePointPositionsOnDataUpdate: true,
+        // jarring to watch. Off for a freshLayout upload (see refreshData()).
+        preservePointPositionsOnDataUpdate: !freshLayout,
         ...this.designConfig(),
       };
+      if (clusterField) {
+        Object.assign(this._cosmoConfig, {
+          pointClusterBy: 'cluster',
+          // Points without a community (e.g. no edges) come back from the
+          // uploaded table as null, which Cosmograph would otherwise turn into a
+          // cluster of its own ("null") and pull all of them together -- only
+          // `undefined` means "not clustered" to it.
+          pointClusterByFn: (value) => (value === null || value === undefined ? undefined : value),
+          simulationCluster: this.clusterStrength,
+        });
+      }
 
       await this._runConfigUpdate(container);
     },
