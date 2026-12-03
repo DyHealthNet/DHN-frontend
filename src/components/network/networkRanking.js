@@ -1,4 +1,4 @@
-// Mirrors the backend's edge-weight formula (network/views/metagraph.py's
+// Mirrors the backend's edge-weight formula (network/whole_network.py's
 // _compute_minus_log_p/_compute_edge_weight): -log10(p) * |effect size|, with
 // p<=0 (or missing) clamped to a tiny epsilon instead of 0/Infinity. Keeping
 // this in sync means "important edge" means the same thing here as it does
