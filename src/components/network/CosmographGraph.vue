@@ -54,7 +54,7 @@ export default {
     // null = no cluster force, the layout behaves exactly as before.
     clusterField: { type: String, default: null },
     // Cluster force coefficient (cosmos.gl simulationCluster, default 0.1 there).
-    clusterStrength: { type: Number, default: 0.3 },
+    clusterStrength: { type: Number, default: 0.1 },
   },
   emits: [
     'point-click', 'link-click', 'background-click',
